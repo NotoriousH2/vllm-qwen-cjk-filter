@@ -1,0 +1,235 @@
+# 한국어 출력용 vLLM V2 logits processor.
+# 생성 단계에서 한자, 가나, 아랍, 인도계, 태국, 키릴, 베트남어 전용 문자가 들어간 토큰을 차단한다.
+# 한글, 라틴, 그리스 문자와 이모지는 허용한다.
+#
+# 차단 판정은 토크나이저 어휘를 원래 바이트열로 복원한 뒤 UTF-8 바이트를 보고 한다.
+#   - 선행 바이트 0xE4~0xE9: U+4000~9FFF(CJK 통합 한자 및 확장 A 일부). 선행 바이트 전용 값이라 다른 문자와
+#     겹치지 않는다. 문자의 앞부분 바이트만 담긴 토큰도 같은 기준으로 차단된다.
+#   - E3 90~BF: U+3400~3FFF(CJK 통합 한자 확장 A), E3 81~83: U+3040~30FF(히라가나, 가타카나)
+#   - EF A4~AB: U+F900~FAFF(CJK 호환 한자), F0 A0~BF: U+20000~3FFFF(CJK 통합 한자 확장 B 이상)
+#   - 선행 바이트 0xD6~0xDF: U+0580~07FF(히브리, 아랍, 시리아, 타나, 응코)
+#   - 선행 바이트 0xE0: U+0800~0FFF(데바나가리 등 인도계 문자, 태국, 라오, 티베트)
+#   - EF AD~B7: U+FB40~FDFF(아랍 및 히브리 문자 표현형), U+FE70~FEFE(아랍 문자 표현형 B)는 복원한 문자로 판정한다.
+#   - 선행 바이트 0xD0~0xD3: U+0400~04FF(키릴)
+#   - E1 BA~BB: U+1E80~1EFF(베트남어 성조 표기용 라틴 확장). ă, đ, ơ, ư는 복원한 문자로 판정한다.
+# 그리스(μ, α), Latin-1 보충(é, ù), E3 80(「」 등 CJK 구두점), E3 84~86(ㄱ, ㅋ 등 호환 자모),
+# E3 88~8F(㈜, ㎏ 등 기호), EF BC~BF(전각 문자), F0 9F(이모지)는 허용한다.
+# 요청 하나만 필터를 끄려면 extra_args(vllm_xargs)에 {"allow_cjk": true}를 넣는다.
+#
+# 인터페이스: vllm/v1/worker/gpu/sample/logits_processor/interface.py (V2 모델 러너, vLLM 0.34에서 확인).
+# speculative decoding(MTP)의 검증 단계도 같은 apply_sampling_params 경로를 거치므로 draft 토큰에도 적용된다.
+#
+# 단독 실행(vLLM 불필요): python no_cjk.py <모델 폴더 또는 .gguf> [--ids F] [--logit-bias F]
+#   차단 토큰 수와 예시를 보여 주고, llama.cpp에서 쓸 차단 목록을 파일로 저장한다.
+
+from __future__ import annotations
+
+import json
+import os
+
+try:
+    from vllm.v1.worker.gpu.sample.logits_processor.interface import (
+        LogitsContext,
+        LogitsProcessor,
+        LogitsProcRequestState,
+    )
+except ImportError:  # vLLM 없이 어휘만 검사할 때
+    LogitsProcessor = object
+
+
+def _byte_decoder() -> dict[str, int]:
+    # GPT-2 byte-level BPE에서 쓰는 문자와 바이트의 대응표
+    bs = list(range(33, 127)) + list(range(161, 173)) + list(range(174, 256))
+    cs = bs[:]
+    n = 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + n)
+            n += 1
+    return {chr(c): b for b, c in zip(bs, cs)}
+
+
+def _is_cjk_bytes(b: bytes) -> bool:
+    for i, x in enumerate(b):
+        if 0xE4 <= x <= 0xE9 or 0xD6 <= x <= 0xDF or x == 0xE0 or 0xD0 <= x <= 0xD3:
+            return True
+        nx = b[i + 1] if i + 1 < len(b) else None
+        if nx is None:
+            continue
+        if x == 0xE3 and (0x81 <= nx <= 0x83 or 0x90 <= nx <= 0xBF):
+            return True
+        if x == 0xEF and (0xA4 <= nx <= 0xAB or 0xAD <= nx <= 0xB7):
+            return True
+        if x == 0xF0 and 0xA0 <= nx <= 0xBF:
+            return True
+        if x == 0xE1 and 0xBA <= nx <= 0xBB:
+            return True
+    return any(("\ufe70" <= ch <= "\ufeff" and ch != "\ufeff") or ch in "ăĂđĐơƠưƯ" for ch in b.decode("utf-8", "ignore"))
+
+
+def _read_gguf_vocab(path: str) -> tuple[list[str], list[int]]:
+    """GGUF 메타데이터에서 tokenizer.ggml.tokens와 token_type만 읽는다. 외부 의존성은 없다."""
+    import struct
+
+    with open(path, "rb") as f:
+        def rd(fmt):
+            return struct.unpack("<" + fmt, f.read(struct.calcsize("<" + fmt)))[0]
+
+        def rstr():
+            return f.read(rd("Q")).decode("utf-8", "surrogateescape")
+
+        sizes = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
+
+        def rval(t):
+            if t == 8:
+                return rstr()
+            if t == 9:
+                et, n = rd("I"), rd("Q")
+                return [rval(et) for _ in range(n)]
+            return rd(sizes[t])
+
+        if f.read(4) != b"GGUF":
+            raise ValueError(f"GGUF 파일이 아닙니다: {path}")
+        rd("I")  # version
+        rd("Q")  # tensor count
+        tokens, types = None, None
+        for _ in range(rd("Q")):
+            key, t = rstr(), rd("I")
+            v = rval(t)
+            if key == "tokenizer.ggml.model" and v not in ("gpt2",):
+                raise ValueError(f"byte-level BPE(gpt2) 토크나이저만 지원합니다: {v}")
+            if key == "tokenizer.ggml.tokens":
+                tokens = v
+            elif key == "tokenizer.ggml.token_type":
+                types = v
+            if tokens is not None and types is not None:
+                break
+    if tokens is None:
+        raise ValueError(f"tokenizer.ggml.tokens가 없습니다: {path}")
+    return tokens, types or [1] * len(tokens)
+
+
+def vocab_items(model: str):
+    """특수 토큰을 제외한 (토큰 문자열, id)를 차례로 돌려준다.
+
+    model: HF 모델 폴더(tokenizer.json) 또는 .gguf 파일
+    """
+    if model.endswith(".gguf"):
+        tokens, types = _read_gguf_vocab(model)
+        for i, (t, ty) in enumerate(zip(tokens, types)):
+            if ty in (3, 4):  # CONTROL, USER_DEFINED
+                continue
+            yield t, i
+        return
+    path = os.path.join(model, "tokenizer.json")
+    if not os.path.isfile(path):  # Qwen4는 기본 토크나이저가 tiktoken이고 HF 호환 파일은 tokenizer-compat/에 있다
+        path = os.path.join(model, "tokenizer-compat", "tokenizer.json")
+    with open(path, encoding="utf-8") as f:
+        tok = json.load(f)
+    special = {t["id"] for t in tok.get("added_tokens", [])}
+    for t, i in tok["model"]["vocab"].items():
+        if i not in special:
+            yield t, i
+
+
+def blocked_token_ids(model: str) -> list[int]:
+    dec = _byte_decoder()
+    ids = []
+    for t, i in vocab_items(model):
+        try:
+            b = bytes(dec[ch] for ch in t)
+        except KeyError:
+            continue
+        if _is_cjk_bytes(b):
+            ids.append(i)
+    return sorted(ids)
+
+
+class NoCJK(LogitsProcessor):
+    def __init__(self, vllm_config, req_states: LogitsProcRequestState):
+        import numpy as np
+        import torch
+
+        from vllm.logger import init_logger
+        from vllm.v1.worker.gpu.buffer_utils import UvaBackedTensor
+
+        mc = vllm_config.model_config
+        model_dir = mc.tokenizer or mc.model
+        ids = blocked_token_ids(model_dir)
+        vocab = req_states.vocab_size
+        ids = [i for i in ids if i < vocab]
+        mask = torch.zeros(vocab, dtype=torch.bool)
+        mask[torch.tensor(ids, dtype=torch.long)] = True
+        self.mask = mask.to(req_states.device)
+        self.enabled = UvaBackedTensor(req_states.max_num_reqs, dtype=torch.int32)
+        self.np = np
+        init_logger(__name__).info("NoCJK: 차단 토큰 %d개 (어휘 %d)", len(ids), vocab)
+
+    @classmethod
+    def validate_params(cls, sampling_params) -> None:
+        v = (sampling_params.extra_args or {}).get("allow_cjk")
+        if v is not None and not isinstance(v, bool):
+            raise ValueError("allow_cjk 값은 true 또는 false여야 합니다")
+
+    def add_request(self, req_idx: int, sampling_params) -> bool:
+        on = not bool((sampling_params.extra_args or {}).get("allow_cjk", False))
+        self.enabled.np[req_idx] = int(on)
+        return on
+
+    def apply_staged_writes(self) -> None:
+        self.enabled.copy_to_uva()
+
+    def apply(self, logits, ctx: LogitsContext):
+        on = self.enabled.np[ctx.idx_mapping_np]
+        if not self.np.any(on):
+            return logits
+        mask = self.mask[: logits.shape[1]]
+        if self.np.all(on):
+            logits.masked_fill_(mask, float("-inf"))
+        else:
+            rows = self.enabled.gpu[ctx.expanded_idx_mapping].bool()
+            logits.masked_fill_(rows[:, None] & mask[None, :], float("-inf"))
+        return logits
+
+
+def main(argv=None) -> None:
+    import argparse
+
+    ap = argparse.ArgumentParser(description="차단 토큰 확인 및 내보내기 (vLLM 불필요)")
+    ap.add_argument("model", help="HF 모델 폴더(tokenizer.json) 또는 .gguf 파일")
+    ap.add_argument("--ids", metavar="FILE", help="차단 토큰 id를 JSON 배열로 저장합니다")
+    ap.add_argument("--logit-bias", metavar="FILE",
+                    help='llama.cpp 요청에 넣을 [[id, false], ...] 형식 JSON을 저장합니다')
+    a = ap.parse_args(argv)
+
+    ids = blocked_token_ids(a.model)
+    blocked = set(ids)
+    dec = _byte_decoder()
+    total = hangul = blocked_hangul = 0
+    samples = []
+    for t, i in vocab_items(a.model):
+        total += 1
+        try:
+            text = bytes(dec[ch] for ch in t).decode("utf-8", "ignore")
+        except KeyError:
+            continue
+        if any("\uac00" <= ch <= "\ud7a3" for ch in text):
+            hangul += 1
+            blocked_hangul += i in blocked
+        if i in blocked and text.strip() and len(samples) < 20:
+            samples.append(text.strip())
+    print(f"특수 토큰 제외 어휘 {total:,}개 중 차단 {len(ids):,}개")
+    print(f"한글 포함 토큰 {hangul:,}개 중 차단 {blocked_hangul}개")
+    print("차단 예시:", " ".join(samples))
+
+    if a.ids:
+        with open(a.ids, "w") as f:
+            json.dump(ids, f)
+    if a.logit_bias:
+        with open(a.logit_bias, "w") as f:
+            json.dump([[i, False] for i in ids], f, separators=(",", ":"))
+
+
+if __name__ == "__main__":
+    main()
