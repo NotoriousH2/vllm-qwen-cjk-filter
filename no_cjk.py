@@ -146,6 +146,19 @@ def blocked_token_ids(model: str) -> list[int]:
     return sorted(ids)
 
 
+def _allow(sampling_params) -> bool:
+    # OpenAI 호환 서버의 vllm_xargs 는 값 타입이 str | int | float 라서 JSON true 가 1 로 바뀌어 들어온다.
+    # 그래서 bool 뿐 아니라 1/0 과 "true"/"false" 도 받는다.
+    v = (sampling_params.extra_args or {}).get("allow_cjk")
+    if v is None:
+        return False
+    if isinstance(v, (bool, int)) and v in (0, 1):
+        return bool(v)
+    if isinstance(v, str) and v.lower() in ("true", "false", "1", "0"):
+        return v.lower() in ("true", "1")
+    raise ValueError("allow_cjk 값은 true 또는 false여야 합니다")
+
+
 class NoCJK(LogitsProcessor):
     def __init__(self, vllm_config, req_states: LogitsProcRequestState):
         import numpy as np
@@ -168,12 +181,10 @@ class NoCJK(LogitsProcessor):
 
     @classmethod
     def validate_params(cls, sampling_params) -> None:
-        v = (sampling_params.extra_args or {}).get("allow_cjk")
-        if v is not None and not isinstance(v, bool):
-            raise ValueError("allow_cjk 값은 true 또는 false여야 합니다")
+        _allow(sampling_params)
 
     def add_request(self, req_idx: int, sampling_params) -> bool:
-        on = not bool((sampling_params.extra_args or {}).get("allow_cjk", False))
+        on = not _allow(sampling_params)
         self.enabled.np[req_idx] = int(on)
         return on
 
