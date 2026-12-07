@@ -3,6 +3,8 @@
 # 한글, 라틴, 그리스 문자와 이모지는 허용한다.
 #
 # 차단 판정은 토크나이저 어휘를 원래 바이트열로 복원한 뒤 UTF-8 바이트를 보고 한다.
+# 바이트 복원은 byte-level BPE(Qwen, Llama 3 등)와 byte fallback을 쓰는 SentencePiece 계열 BPE(Gemma 등)를
+# 지원하고, 그 밖의 토크나이저는 기동할 때 오류를 낸다.
 #   - 선행 바이트 0xE4~0xE9: U+4000~9FFF(CJK 통합 한자 및 확장 A 일부). 선행 바이트 전용 값이라 다른 문자와
 #     겹치지 않는다. 문자의 앞부분 바이트만 담긴 토큰도 같은 기준으로 차단된다.
 #   - E3 90~BF: U+3400~3FFF(CJK 통합 한자 확장 A), E3 81~83: U+3040~30FF(히라가나, 가타카나)
@@ -27,6 +29,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 
 try:
     from vllm.v1.worker.gpu.sample.logits_processor.interface import (
@@ -69,8 +72,8 @@ def _is_cjk_bytes(b: bytes) -> bool:
     return any(("\ufe70" <= ch <= "\ufeff" and ch != "\ufeff") or ch in "ăĂđĐơƠưƯ" for ch in b.decode("utf-8", "ignore"))
 
 
-def _read_gguf_vocab(path: str) -> tuple[list[str], list[int]]:
-    """GGUF 메타데이터에서 tokenizer.ggml.tokens와 token_type만 읽는다. 외부 의존성은 없다."""
+def _read_gguf_vocab(path: str) -> tuple[str, list[str], list[int]]:
+    """GGUF 메타데이터에서 tokenizer.ggml.model, tokens, token_type만 읽는다. 외부 의존성은 없다."""
     import struct
 
     with open(path, "rb") as f:
@@ -94,53 +97,95 @@ def _read_gguf_vocab(path: str) -> tuple[list[str], list[int]]:
             raise ValueError(f"GGUF 파일이 아닙니다: {path}")
         rd("I")  # version
         rd("Q")  # tensor count
-        tokens, types = None, None
+        kind, tokens, types = None, None, None
         for _ in range(rd("Q")):
             key, t = rstr(), rd("I")
             v = rval(t)
-            if key == "tokenizer.ggml.model" and v not in ("gpt2",):
-                raise ValueError(f"byte-level BPE(gpt2) 토크나이저만 지원합니다: {v}")
-            if key == "tokenizer.ggml.tokens":
+            if key == "tokenizer.ggml.model":
+                kind = v
+            elif key == "tokenizer.ggml.tokens":
                 tokens = v
             elif key == "tokenizer.ggml.token_type":
                 types = v
-            if tokens is not None and types is not None:
+            if kind is not None and tokens is not None and types is not None:
                 break
     if tokens is None:
         raise ValueError(f"tokenizer.ggml.tokens가 없습니다: {path}")
-    return tokens, types or [1] * len(tokens)
+    return kind or "", tokens, types or [1] * len(tokens)
 
 
-def vocab_items(model: str):
-    """특수 토큰을 제외한 (토큰 문자열, id)를 차례로 돌려준다.
+_BYTE_TOKEN = re.compile(r"^<0x([0-9A-Fa-f]{2})>$")
+
+
+def _spm_bytes(t: str) -> bytes:
+    # SentencePiece 계열(byte fallback): <0xNN>은 바이트 하나, 나머지는 ▁를 공백으로 바꾼 UTF-8
+    m = _BYTE_TOKEN.match(t)
+    return bytes([int(m[1], 16)]) if m else t.replace("\u2581", " ").encode("utf-8")
+
+
+def _types_in(node) -> set[str]:
+    # tokenizer.json의 decoder, pre_tokenizer 등에 들어 있는 type 이름을 모두 모은다(Sequence 포함)
+    if isinstance(node, dict):
+        out = {node["type"]} if isinstance(node.get("type"), str) else set()
+        for v in node.values():
+            out |= _types_in(v)
+        return out
+    if isinstance(node, list):
+        return set().union(*map(_types_in, node)) if node else set()
+    return set()
+
+
+def vocab_bytes(model: str) -> dict[int, bytes]:
+    """특수 토큰을 제외한 어휘의 토큰 id와 원래 바이트열.
 
     model: HF 모델 폴더(tokenizer.json) 또는 .gguf 파일
+    지원하는 토크나이저는 두 가지다.
+      - byte-level BPE(Qwen, Llama 3 등): 토큰 문자열이 GPT-2 문자표로 바이트를 나타낸다.
+      - byte fallback을 쓰는 SentencePiece 계열 BPE(Gemma 등): 토큰은 UTF-8 문자열이고,
+        어휘에 없는 문자는 <0xNN> 바이트 토큰으로 나뉜다.
+    그 밖의 토크나이저는 바이트를 복원할 수 없어 오류를 낸다. 잘못 복원하면 엉뚱한 토큰을 차단한다.
     """
+    out = {}
     if model.endswith(".gguf"):
-        tokens, types = _read_gguf_vocab(model)
+        kind, tokens, types = _read_gguf_vocab(model)
+        if kind == "gpt2":
+            dec = _byte_decoder()
+            conv = lambda t: bytes(dec[ch] for ch in t)  # noqa: E731
+        elif 6 in types:  # BYTE 토큰이 있으면 SentencePiece byte fallback
+            conv = _spm_bytes
+        else:
+            raise ValueError(f"지원하지 않는 토크나이저입니다(tokenizer.ggml.model={kind!r}): {model}")
         for i, (t, ty) in enumerate(zip(tokens, types)):
-            if ty in (3, 4):  # CONTROL, USER_DEFINED
+            if ty in (2, 3, 4, 5):  # UNKNOWN, CONTROL, USER_DEFINED, UNUSED
                 continue
-            yield t, i
-        return
+            try:
+                out[i] = conv(t)
+            except KeyError:
+                continue
+        return out
+
     path = os.path.join(model, "tokenizer.json")
     if not os.path.isfile(path):  # Qwen4는 기본 토크나이저가 tiktoken이고 HF 호환 파일은 tokenizer-compat/에 있다
         path = os.path.join(model, "tokenizer-compat", "tokenizer.json")
     with open(path, encoding="utf-8") as f:
         tok = json.load(f)
+    vocab = tok["model"].get("vocab")
+    types = _types_in(tok.get("decoder")) | _types_in(tok.get("pre_tokenizer"))
+    if tok["model"].get("type") != "BPE" or not isinstance(vocab, dict):
+        raise ValueError(f"BPE 토크나이저만 지원합니다(model.type={tok['model'].get('type')!r}): {path}")
+    if "ByteLevel" in types:
+        dec = _byte_decoder()
+        conv = lambda t: bytes(dec[ch] for ch in t)  # noqa: E731
+    elif "ByteFallback" in types or tok["model"].get("byte_fallback"):
+        conv = _spm_bytes
+    else:
+        raise ValueError(f"byte-level BPE나 byte fallback이 아닌 토크나이저는 지원하지 않습니다: {path}")
     special = {t["id"] for t in tok.get("added_tokens", [])}
-    for t, i in tok["model"]["vocab"].items():
-        if i not in special:
-            yield t, i
-
-
-def vocab_bytes(model: str) -> dict[int, bytes]:
-    """특수 토큰을 제외한 어휘의 토큰 id와 원래 바이트열."""
-    dec = _byte_decoder()
-    out = {}
-    for t, i in vocab_items(model):
+    for t, i in vocab.items():
+        if i in special:
+            continue
         try:
-            out[i] = bytes(dec[ch] for ch in t)
+            out[i] = conv(t)
         except KeyError:
             continue
     return out
@@ -242,7 +287,8 @@ class NoCJK(LogitsProcessor):
         self.next_mask = next_mask.to(req_states.device)
         self.enabled = UvaBackedTensor(req_states.max_num_reqs, dtype=torch.int32)
         self.np = np
-        init_logger(__name__).info(
+        # 이름이 vllm.으로 시작해야 vLLM 로그 설정(INFO 출력)을 따른다. __name__(no_cjk)이면 기동 로그에 안 나온다.
+        init_logger("vllm.no_cjk").info(
             "NoCJK: 차단 토큰 %d개, 이어붙임 규칙 %d개 (어휘 %d)", len(ids), len(rules), vocab
         )
 
@@ -286,15 +332,11 @@ def main(argv=None) -> None:
 
     ids = blocked_token_ids(a.model)
     blocked = set(ids)
-    dec = _byte_decoder()
     total = hangul = blocked_hangul = 0
     samples = []
-    for t, i in vocab_items(a.model):
+    for i, b in vocab_bytes(a.model).items():
         total += 1
-        try:
-            text = bytes(dec[ch] for ch in t).decode("utf-8", "ignore")
-        except KeyError:
-            continue
+        text = b.decode("utf-8", "ignore")
         if any("\uac00" <= ch <= "\ud7a3" for ch in text):
             hangul += 1
             blocked_hangul += i in blocked
@@ -303,6 +345,7 @@ def main(argv=None) -> None:
     print(f"특수 토큰 제외 어휘 {total:,}개 중 차단 {len(ids):,}개")
     print(f"한글 포함 토큰 {hangul:,}개 중 차단 {blocked_hangul}개")
     print("차단 예시:", " ".join(samples))
+    print(f"이어붙임 규칙 {len(tail_rules(a.model))}개")
 
     if a.ids:
         with open(a.ids, "w") as f:
