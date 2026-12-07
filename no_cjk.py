@@ -376,7 +376,7 @@ class NoCJK(LogitsProcessor):
         self.np = np
         # 이름이 vllm.으로 시작해야 vLLM 로그 설정(INFO 출력)을 따른다. __name__(no_cjk)이면 기동 로그에 안 나온다.
         init_logger("vllm.no_cjk").info(
-            "NoCJK: 차단 토큰 %d개, 이어붙임 규칙 %d개 (어휘 %d)", len(ids), len(rules), vocab
+            "NoCJK: 차단 토큰 %d개, 부분 바이트 규칙 %d개 (어휘 %d)", len(ids), len(rules), vocab
         )
 
     @classmethod
@@ -415,8 +415,8 @@ def main(argv=None) -> None:
     ap.add_argument("--ids", metavar="FILE", help="차단 토큰 id를 JSON 배열로 저장합니다")
     ap.add_argument("--logit-bias", metavar="FILE",
                     help='llama.cpp 요청에 넣을 [[id, false], ...] 형식 JSON을 저장합니다')
-    ap.add_argument("--block-tails", action="store_true",
-                    help="--ids, --logit-bias에 꼬리 토큰 차단을 더합니다(tail_report 참고)")
+    ap.add_argument("--block-partial", action="store_true",
+                    help="--ids, --logit-bias에 미완성 문자로 끝나는 토큰 차단을 더합니다(tail_report 참고)")
     a = ap.parse_args(argv)
 
     ids = blocked_token_ids(a.model)
@@ -434,14 +434,14 @@ def main(argv=None) -> None:
     print(f"특수 토큰 제외 어휘 {total:,}개 중 차단 {len(ids):,}개")
     print(f"한글 포함 토큰 {hangul:,}개 중 차단 {blocked_hangul}개")
     print("차단 예시:", " ".join(samples))
-    print(f"이어붙임 규칙 {len(tail_rules(a.model))}개")
+    print(f"부분 바이트 규칙 {len(tail_rules(a.model))}개")
 
-    if a.block_tails:
-        print("꼬리 토큰 차단(막는 문자 / 잃는 문자 / 잃는 예):")
+    if a.block_partial:
+        print("미완성 문자로 끝나는 토큰 차단(막는 문자 / 잃는 문자 / 잃는 예):")
         for p, n_block, n_lose, ex, ok in tail_report(a.model):
             print(f"  {'차단' if ok else '허용'} {p.hex(' '):>8}  {n_block:6,} / {n_lose:6,}  {ex}")
         extra = tail_block_ids(a.model)
-        print(f"꼬리 토큰 {len(extra)}개를 더해 {len(ids) + len(extra):,}개를 차단합니다")
+        print(f"토큰 {len(extra)}개를 더해 {len(ids) + len(extra):,}개를 차단합니다")
         ids = sorted(set(ids) | set(extra))
 
     if a.ids:
