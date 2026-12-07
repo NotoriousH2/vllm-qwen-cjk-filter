@@ -14,6 +14,7 @@
 #   - E1 BA~BB: U+1E80~1EFF(베트남어 성조 표기용 라틴 확장). ă, đ, ơ, ư는 복원한 문자로 판정한다.
 # 그리스(μ, α), Latin-1 보충(é, ù), E3 80(「」 등 CJK 구두점), E3 84~86(ㄱ, ㅋ 등 호환 자모),
 # E3 88~8F(㈜, ㎏ 등 기호), EF BC~BF(전각 문자), F0 9F(이모지)는 허용한다.
+# 선행 바이트만 담긴 토큰 뒤에서는 이어 붙여 차단 문자가 되거나 UTF-8이 깨지는 토큰을 막는다(tail_rules).
 # 요청 하나만 필터를 끄려면 extra_args(vllm_xargs)에 {"allow_cjk": true}를 넣는다.
 #
 # 인터페이스: vllm/v1/worker/gpu/sample/logits_processor/interface.py (V2 모델 러너, vLLM 0.34에서 확인).
@@ -133,17 +134,72 @@ def vocab_items(model: str):
             yield t, i
 
 
-def blocked_token_ids(model: str) -> list[int]:
+def vocab_bytes(model: str) -> dict[int, bytes]:
+    """특수 토큰을 제외한 어휘의 토큰 id와 원래 바이트열."""
     dec = _byte_decoder()
-    ids = []
+    out = {}
     for t, i in vocab_items(model):
         try:
-            b = bytes(dec[ch] for ch in t)
+            out[i] = bytes(dec[ch] for ch in t)
         except KeyError:
             continue
-        if _is_cjk_bytes(b):
-            ids.append(i)
-    return sorted(ids)
+    return out
+
+
+def blocked_token_ids(model: str) -> list[int]:
+    return sorted(i for i, b in vocab_bytes(model).items() if _is_cjk_bytes(b))
+
+
+def _open_tail(b: bytes) -> bytes:
+    # 토큰 끝에 남은 미완성 UTF-8 문자(선행 바이트와 연속 바이트 0~2개). 없으면 b"".
+    for k in (1, 2, 3):
+        if len(b) < k:
+            break
+        x = b[-k]
+        need = 2 if 0xC0 <= x <= 0xDF else 3 if 0xE0 <= x <= 0xEF else 4 if 0xF0 <= x <= 0xF7 else 0
+        if need:
+            return b[-k:] if k < need else b""
+        if not 0x80 <= x <= 0xBF:
+            return b""
+    return b""
+
+
+def _valid_join(p: bytes, b: bytes) -> bool:
+    # 미완성 꼬리 p 뒤에 b를 붙였을 때 첫 문자가 올바른 UTF-8인가. b가 짧으면 0x80으로 채워 본다.
+    lead = p[0]
+    need = 2 if lead <= 0xDF else 3 if lead <= 0xEF else 4
+    rest = need - len(p)
+    head = b[:rest] + b"\x80" * max(0, rest - len(b))
+    try:
+        (p + head).decode("utf-8")
+        return True
+    except UnicodeDecodeError:
+        return False
+
+
+def tail_rules(model: str) -> list[tuple[list[int], list[int]]]:
+    """이어붙임 차단 규칙 [(꼬리 토큰 id들, 그 뒤에 오면 차단할 토큰 id들)].
+
+    선행 바이트 하나만 담긴 토큰(E3, EF, F0 등)은 그 자체로는 「」, 전각 문자, 이모지와 구분되지 않아
+    허용한다. 그런데 어휘에 통째로 없는 확장 A, 확장 B 한자는 [E3][90][87], [F0][A0 80][8C]처럼
+    바이트 토큰으로 나뉘어 생성되므로, 토큰 하나씩만 보면 필터를 켜도 그대로 출력된다.
+    직전 토큰의 미완성 꼬리와 이어 붙였을 때 차단 문자가 되는 토큰을 막는다.
+    이어 붙여 UTF-8이 깨지는 토큰도 막는다. 한자만 막으면 모델이 잘못된 연속 바이트를 골라 '�'가 출력된다.
+    세 토큰에 걸친 경우([EF][B9~BB][xx], 아랍 문자 표현형 B)는 다루지 않는다.
+    """
+    vb = vocab_bytes(model)
+    tails: dict[bytes, list[int]] = {}
+    for i, b in vb.items():
+        p = _open_tail(b)
+        if p and not _is_cjk_bytes(b):
+            tails.setdefault(p, []).append(i)
+    conts = [(i, b) for i, b in vb.items() if b and 0x80 <= b[0] <= 0xBF]
+    rules = []
+    for p, ids in tails.items():
+        nxt = [i for i, b in conts if _is_cjk_bytes(p + b) or not _valid_join(p, b)]
+        if nxt:
+            rules.append((ids, nxt))
+    return rules
 
 
 def _allow(sampling_params) -> bool:
@@ -175,9 +231,20 @@ class NoCJK(LogitsProcessor):
         mask = torch.zeros(vocab, dtype=torch.bool)
         mask[torch.tensor(ids, dtype=torch.long)] = True
         self.mask = mask.to(req_states.device)
+        # tail_cls[직전 토큰] = 규칙 번호(0은 규칙 없음), next_mask[규칙 번호] = 그 뒤에 차단할 토큰
+        rules = tail_rules(model_dir)
+        tail_cls = torch.zeros(vocab, dtype=torch.long)
+        next_mask = torch.zeros(len(rules) + 1, vocab, dtype=torch.bool)
+        for k, (tids, nids) in enumerate(rules, 1):
+            tail_cls[torch.tensor([i for i in tids if i < vocab], dtype=torch.long)] = k
+            next_mask[k, torch.tensor([i for i in nids if i < vocab], dtype=torch.long)] = True
+        self.tail_cls = tail_cls.to(req_states.device)
+        self.next_mask = next_mask.to(req_states.device)
         self.enabled = UvaBackedTensor(req_states.max_num_reqs, dtype=torch.int32)
         self.np = np
-        init_logger(__name__).info("NoCJK: 차단 토큰 %d개 (어휘 %d)", len(ids), vocab)
+        init_logger(__name__).info(
+            "NoCJK: 차단 토큰 %d개, 이어붙임 규칙 %d개 (어휘 %d)", len(ids), len(rules), vocab
+        )
 
     @classmethod
     def validate_params(cls, sampling_params) -> None:
@@ -195,12 +262,15 @@ class NoCJK(LogitsProcessor):
         on = self.enabled.np[ctx.idx_mapping_np]
         if not self.np.any(on):
             return logits
-        mask = self.mask[: logits.shape[1]]
+        v = logits.shape[1]
+        # 각 행의 직전 토큰은 그 행에 입력된 토큰이다(MTP 검증 행이면 draft 토큰).
+        prev = ctx.input_ids.long().clamp_(0, self.tail_cls.shape[0] - 1)
+        mask = self.mask[None, :v] | self.next_mask[self.tail_cls[prev], :v]
         if self.np.all(on):
             logits.masked_fill_(mask, float("-inf"))
         else:
             rows = self.enabled.gpu[ctx.expanded_idx_mapping].bool()
-            logits.masked_fill_(rows[:, None] & mask[None, :], float("-inf"))
+            logits.masked_fill_(rows[:, None] & mask, float("-inf"))
         return logits
 
 
