@@ -72,8 +72,15 @@ def _is_cjk_bytes(b: bytes) -> bool:
     return any(("\ufe70" <= ch <= "\ufeff" and ch != "\ufeff") or ch in "ăĂđĐơƠưƯ" for ch in b.decode("utf-8", "ignore"))
 
 
-def _read_gguf_vocab(path: str) -> tuple[str, list[str], list[int]]:
-    """GGUF 메타데이터에서 tokenizer.ggml.model, tokens, token_type만 읽는다. 외부 의존성은 없다."""
+def _is_gguf(path: str) -> bool:
+    if not os.path.isfile(path):
+        return False
+    with open(path, "rb") as f:
+        return f.read(4) == b"GGUF"
+
+
+def _read_gguf_vocab(path: str) -> tuple[str, list[str], list[int], list[str]]:
+    """GGUF 메타데이터에서 tokenizer.ggml.model, tokens, token_type, merges만 읽는다. 외부 의존성은 없다."""
     import struct
 
     with open(path, "rb") as f:
@@ -97,7 +104,7 @@ def _read_gguf_vocab(path: str) -> tuple[str, list[str], list[int]]:
             raise ValueError(f"GGUF 파일이 아닙니다: {path}")
         rd("I")  # version
         rd("Q")  # tensor count
-        kind, tokens, types = None, None, None
+        kind, tokens, types, merges = None, None, None, []
         for _ in range(rd("Q")):
             key, t = rstr(), rd("I")
             v = rval(t)
@@ -107,11 +114,11 @@ def _read_gguf_vocab(path: str) -> tuple[str, list[str], list[int]]:
                 tokens = v
             elif key == "tokenizer.ggml.token_type":
                 types = v
-            if kind is not None and tokens is not None and types is not None:
-                break
+            elif key == "tokenizer.ggml.merges":
+                merges = v
     if tokens is None:
         raise ValueError(f"tokenizer.ggml.tokens가 없습니다: {path}")
-    return kind or "", tokens, types or [1] * len(tokens)
+    return kind or "", tokens, types or [1] * len(tokens), merges
 
 
 _BYTE_TOKEN = re.compile(r"^<0x([0-9A-Fa-f]{2})>$")
@@ -135,55 +142,61 @@ def _types_in(node) -> set[str]:
     return set()
 
 
-def vocab_bytes(model: str) -> dict[int, bytes]:
-    """특수 토큰을 제외한 어휘의 토큰 id와 원래 바이트열.
+def _load_tokenizer(model: str) -> dict:
+    """어휘와 병합 규칙을 읽어 {"kind", "vocab"(토큰 문자열 -> id, 특수 토큰 제외), "merges", "ignore_merges"}로 돌려준다.
 
-    model: HF 모델 폴더(tokenizer.json) 또는 .gguf 파일
+    model: HF 모델 폴더(tokenizer.json) 또는 GGUF 파일
     지원하는 토크나이저는 두 가지다.
       - byte-level BPE(Qwen, Llama 3 등): 토큰 문자열이 GPT-2 문자표로 바이트를 나타낸다.
       - byte fallback을 쓰는 SentencePiece 계열 BPE(Gemma 등): 토큰은 UTF-8 문자열이고,
         어휘에 없는 문자는 <0xNN> 바이트 토큰으로 나뉜다.
     그 밖의 토크나이저는 바이트를 복원할 수 없어 오류를 낸다. 잘못 복원하면 엉뚱한 토큰을 차단한다.
     """
-    out = {}
-    if model.endswith(".gguf"):
-        kind, tokens, types = _read_gguf_vocab(model)
+    if _is_gguf(model):
+        kind, tokens, types, merges = _read_gguf_vocab(model)
         if kind == "gpt2":
-            dec = _byte_decoder()
-            conv = lambda t: bytes(dec[ch] for ch in t)  # noqa: E731
+            kind = "bytelevel"
         elif 6 in types:  # BYTE 토큰이 있으면 SentencePiece byte fallback
-            conv = _spm_bytes
+            kind = "spm"
         else:
             raise ValueError(f"지원하지 않는 토크나이저입니다(tokenizer.ggml.model={kind!r}): {model}")
-        for i, (t, ty) in enumerate(zip(tokens, types)):
-            if ty in (2, 3, 4, 5):  # UNKNOWN, CONTROL, USER_DEFINED, UNUSED
-                continue
-            try:
-                out[i] = conv(t)
-            except KeyError:
-                continue
-        return out
+        vocab = {t: i for i, (t, ty) in enumerate(zip(tokens, types)) if ty not in (2, 3, 4, 5)}
+        return {"kind": kind, "vocab": vocab, "merges": merges, "ignore_merges": False}
 
     path = os.path.join(model, "tokenizer.json")
     if not os.path.isfile(path):  # Qwen4는 기본 토크나이저가 tiktoken이고 HF 호환 파일은 tokenizer-compat/에 있다
         path = os.path.join(model, "tokenizer-compat", "tokenizer.json")
     with open(path, encoding="utf-8") as f:
         tok = json.load(f)
-    vocab = tok["model"].get("vocab")
+    m = tok["model"]
+    if m.get("type") != "BPE" or not isinstance(m.get("vocab"), dict):
+        raise ValueError(f"BPE 토크나이저만 지원합니다(model.type={m.get('type')!r}): {path}")
     types = _types_in(tok.get("decoder")) | _types_in(tok.get("pre_tokenizer"))
-    if tok["model"].get("type") != "BPE" or not isinstance(vocab, dict):
-        raise ValueError(f"BPE 토크나이저만 지원합니다(model.type={tok['model'].get('type')!r}): {path}")
     if "ByteLevel" in types:
-        dec = _byte_decoder()
-        conv = lambda t: bytes(dec[ch] for ch in t)  # noqa: E731
-    elif "ByteFallback" in types or tok["model"].get("byte_fallback"):
-        conv = _spm_bytes
+        kind = "bytelevel"
+    elif "ByteFallback" in types or m.get("byte_fallback"):
+        kind = "spm"
     else:
         raise ValueError(f"byte-level BPE나 byte fallback이 아닌 토크나이저는 지원하지 않습니다: {path}")
     special = {t["id"] for t in tok.get("added_tokens", [])}
-    for t, i in vocab.items():
-        if i in special:
-            continue
+    vocab = {t: i for t, i in m["vocab"].items() if i not in special}
+    merges = [x if isinstance(x, str) else " ".join(x) for x in m.get("merges", [])]
+    return {"kind": kind, "vocab": vocab, "merges": merges, "ignore_merges": bool(m.get("ignore_merges"))}
+
+
+def _token_bytes(kind: str):
+    if kind == "spm":
+        return _spm_bytes
+    dec = _byte_decoder()
+    return lambda t: bytes(dec[ch] for ch in t)
+
+
+def vocab_bytes(model: str) -> dict[int, bytes]:
+    """특수 토큰을 제외한 어휘의 토큰 id와 원래 바이트열."""
+    tk = _load_tokenizer(model)
+    conv = _token_bytes(tk["kind"])
+    out = {}
+    for t, i in tk["vocab"].items():
         try:
             out[i] = conv(t)
         except KeyError:
@@ -245,6 +258,80 @@ def tail_rules(model: str) -> list[tuple[list[int], list[int]]]:
         if nxt:
             rules.append((ids, nxt))
     return rules
+
+
+# 꼬리 토큰을 통째로 막아도 잃으면 안 되는 문자: 한글, 라틴, 그리스, 일반 구두점과 기호, 이모지,
+# CJK 구두점, ㈜·㎏ 같은 기호, 전각 문자
+_KEEP = [(0x0080, 0x024F), (0x0370, 0x03FF), (0x1100, 0x11FF), (0x1E00, 0x1EFF), (0x2000, 0x2BFF),
+         (0x3000, 0x303F), (0x3130, 0x318F), (0x3200, 0x33FF), (0xA960, 0xA97F), (0xAC00, 0xD7FF),
+         (0xFF00, 0xFFEF), (0x1F000, 0x1FAFF)]
+
+
+def _char_tokens(c: str, tk: dict, ranks: dict) -> list[str]:
+    # 문자 하나를 토크나이저가 나누는 토큰 문자열들(단독 문자 기준 근사)
+    if tk["kind"] == "spm":
+        return [c] if c in tk["vocab"] else [f"<0x{x:02X}>" for x in c.encode("utf-8")]
+    enc = tk["_enc"]
+    w = [enc[x] for x in c.encode("utf-8")]
+    if tk["ignore_merges"] and "".join(w) in tk["vocab"]:
+        return ["".join(w)]
+    while len(w) > 1:
+        best = min(((ranks.get((w[i], w[i + 1]), 1 << 60), i) for i in range(len(w) - 1)))
+        if best[0] == 1 << 60:
+            break
+        i = best[1]
+        w[i:i + 2] = [w[i] + w[i + 1]]
+    return w
+
+
+def tail_report(model: str) -> list[tuple[bytes, int, int, str, bool]]:
+    """꼬리 토큰을 통째로 막으면 무엇을 막고 무엇을 잃는지. [(꼬리 바이트, 막는 문자 수, 잃는 문자 수, 잃는 예, 막을지)]
+
+    logit_bias처럼 토큰마다 고정으로 적용하는 방식은 이어붙임 차단을 할 수 없다. 대신 선행 바이트 꼬리로
+    끝나는 토큰을 통째로 막으면 그 꼬리를 거쳐 만들어지는 문자를 모두 막는다. 그 꼬리를 거쳐야 하는 허용 문자도
+    함께 잃으므로, 차단 대상을 하나 이상 막고 _KEEP의 문자는 잃지 않는 꼬리만 고른다.
+    판정은 문자 하나를 단독으로 토큰화한 결과로 한다.
+    """
+    import unicodedata
+
+    tk = _load_tokenizer(model)
+    conv = _token_bytes(tk["kind"])
+    ranks = {tuple(m.split(" ", 1)): r for r, m in enumerate(tk["merges"])}
+    tk["_enc"] = {b: c for c, b in _byte_decoder().items()}
+    tail_of = {}
+    for t in tk["vocab"]:
+        try:
+            b = conv(t)
+        except KeyError:
+            continue
+        p = _open_tail(b)
+        if p and not _is_cjk_bytes(b):
+            tail_of[t] = p
+    stat: dict[bytes, list] = {}
+    for cp in range(0x80, 0x40000):
+        c = chr(cp)
+        if unicodedata.category(c) in ("Cn", "Co", "Cs"):
+            continue
+        for t in _char_tokens(c, tk, ranks):
+            p = tail_of.get(t)
+            if p is None:
+                continue
+            st = stat.setdefault(p, [0, 0, "", False])
+            if _is_cjk_bytes(c.encode("utf-8")):
+                st[0] += 1
+            else:
+                st[1] += 1
+                st[3] |= any(a <= cp <= b for a, b in _KEEP)
+                if len(st[2]) < 8:
+                    st[2] += c
+            break
+    return sorted(((p, a, n, ex, a > 0 and not keep) for p, (a, n, ex, keep) in stat.items()), key=lambda x: -x[1])
+
+
+def tail_block_ids(model: str) -> list[int]:
+    """tail_report에서 막기로 고른 꼬리로 끝나는 토큰 id."""
+    chosen = {p for p, _, _, _, ok in tail_report(model) if ok}
+    return sorted(i for i, b in vocab_bytes(model).items() if _open_tail(b) in chosen and not _is_cjk_bytes(b))
 
 
 def _allow(sampling_params) -> bool:
@@ -328,6 +415,8 @@ def main(argv=None) -> None:
     ap.add_argument("--ids", metavar="FILE", help="차단 토큰 id를 JSON 배열로 저장합니다")
     ap.add_argument("--logit-bias", metavar="FILE",
                     help='llama.cpp 요청에 넣을 [[id, false], ...] 형식 JSON을 저장합니다')
+    ap.add_argument("--block-tails", action="store_true",
+                    help="--ids, --logit-bias에 꼬리 토큰 차단을 더합니다(tail_report 참고)")
     a = ap.parse_args(argv)
 
     ids = blocked_token_ids(a.model)
@@ -346,6 +435,14 @@ def main(argv=None) -> None:
     print(f"한글 포함 토큰 {hangul:,}개 중 차단 {blocked_hangul}개")
     print("차단 예시:", " ".join(samples))
     print(f"이어붙임 규칙 {len(tail_rules(a.model))}개")
+
+    if a.block_tails:
+        print("꼬리 토큰 차단(막는 문자 / 잃는 문자 / 잃는 예):")
+        for p, n_block, n_lose, ex, ok in tail_report(a.model):
+            print(f"  {'차단' if ok else '허용'} {p.hex(' '):>8}  {n_block:6,} / {n_lose:6,}  {ex}")
+        extra = tail_block_ids(a.model)
+        print(f"꼬리 토큰 {len(extra)}개를 더해 {len(ids) + len(extra):,}개를 차단합니다")
+        ids = sorted(set(ids) | set(extra))
 
     if a.ids:
         with open(a.ids, "w") as f:
