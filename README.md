@@ -89,13 +89,27 @@ docker run ... \
 
 적용되면 실행 로그에 `NoCJK: 차단 토큰 86066개, 부분 바이트 규칙 13개 (어휘 262144)` 같은 줄이 나옵니다.
 
-### 3. 요청 단위 비활성화
+### 3. 요청 보내기
+
+필터는 서버에서 적용되므로 OpenAI SDK로 평소처럼 요청합니다. 스트리밍(`stream=True`)에도 똑같이 적용됩니다.
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="EMPTY")
+model = client.models.list().data[0].id
+
+r = client.chat.completions.create(
+    model=model,
+    messages=[{"role": "user", "content": "봄에 대한 짧은 글을 써 줘"}],
+)
+```
 
 번역처럼 한자가 꼭 필요한 요청은 `allow_cjk`를 지정하면 그 요청만 필터가 적용되지 않습니다. 같은 배치의 다른 요청에는 계속 적용됩니다.
 
 ```python
 client.chat.completions.create(
-    model="...",
+    model=model,
     messages=[{"role": "user", "content": "이 문장을 중국어로 번역해 줘"}],
     extra_body={"vllm_xargs": {"allow_cjk": True}},
 )
@@ -129,17 +143,27 @@ Qwen 어휘에서는 토큰 4개를 더 막아 확장 B와 호환 한자를 차�
 
 ### 2. 요청에 목록 포함
 
-요청 본문의 `logit_bias` 필드에 파일 내용을 그대로 넣습니다.
+요청 본문의 `logit_bias` 필드에 파일 내용을 그대로 넣습니다. OpenAI SDK의 `logit_bias` 인자는 `{토큰: 숫자}` 형식만 받으므로 `extra_body`로 전달합니다.
 
 ```python
-import json, requests
+import json
+from openai import OpenAI
 
+client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="EMPTY")
 bias = json.load(open("no_cjk_bias.json"))
-r = requests.post("http://127.0.0.1:8080/v1/chat/completions", json={
-    "messages": [{"role": "user", "content": "봄에 대한 짧은 글을 써 줘"}],
-    "logit_bias": bias,
-})
+
+stream = client.chat.completions.create(
+    model="local",
+    messages=[{"role": "user", "content": "봄에 대한 짧은 글을 써 줘"}],
+    stream=True,
+    extra_body={"logit_bias": bias},
+)
+for chunk in stream:
+    if chunk.choices and chunk.choices[0].delta.content:
+        print(chunk.choices[0].delta.content, end="", flush=True)
 ```
+
+`logit_bias`는 토큰을 고르는 단계에서 적용되므로 스트리밍 여부와 관계없이 출력이 같습니다. 필터가 필요 없는 요청은 `extra_body`를 빼고 보냅니다.
 
 ### 모든 요청에 자동 적용하는 방법
 
